@@ -1,0 +1,270 @@
+# Replay conformance for the Vlitz experience recording contract, for a game in any GitHub repository.
+#
+# A game's repository calls it with `uses:`. Vlitz writes that file for you: open the game's Builds page in Vlitz and
+# select "Add replay conformance". The README has the same file.
+#
+#   find         Looks for the manifest. With none, the next two jobs are skipped: they checked nothing.
+#   conformance  Each push and pull request. Builds the replay worker and runs the four checks. It has no access to Vlitz.
+#   register     The default branch only. Registers the manifest and the worker that `conformance` tested.
+#
+# No secret is necessary. `register` proves which repository it runs in with GitHub's identity token, and Vlitz answers a
+# key that lives one hour and reaches one game.
+name: Vlitz recording conformance
+
+on:
+  workflow_call:
+    inputs:
+      game:
+        description: The game's slug in Vlitz.
+        type: string
+        required: true
+      studio:
+        description: The studio's slug in Vlitz. Necessary only when two studios connected this repository.
+        type: string
+        default: ""
+      portal:
+        description: The Vlitz Portal to register in.
+        type: string
+        default: https://portal.vlitz.co
+      manifest:
+        description: The recording manifest, as a path in the repository.
+        type: string
+        default: recording/manifest.json
+      fixtures:
+        description: The recorded fixtures, as one shell pattern.
+        type: string
+        default: recording/fixtures/*.json.gz
+      build:
+        description: The command that builds the replay worker to the path that the manifest names.
+        type: string
+        required: true
+      dotnet-version:
+        description: The .NET SDK that builds the worker, such as 11.0.x. The suite itself needs 10.0, which is always there.
+        type: string
+        default: 10.0.x
+      suite-version:
+        description: The version of Vlitz.Recording.Conformance on nuget.org.
+        type: string
+        default: 0.6.35
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  find:
+    name: Find the manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      manifest: ${{ steps.find.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: ${{ inputs.manifest }}
+          sparse-checkout-cone-mode: false
+
+      - name: Look for the manifest
+        id: find
+        env:
+          MANIFEST: ${{ inputs.manifest }}
+        run: |
+          if [ -f "$MANIFEST" ]; then
+            echo "manifest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "manifest=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Vlitz recording::There is no $MANIFEST yet, so nothing was checked. recording/README.md says what to write."
+          fi
+
+  conformance:
+    name: Conformance
+    needs: find
+    if: needs.find.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      MANIFEST: ${{ inputs.manifest }}
+      FIXTURES: ${{ inputs.fixtures }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            ${{ inputs.dotnet-version }}
+
+      # A JavaScript game's worker is a Node module. Vlitz replays it on Node 24.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+
+      - name: Install the suite
+        env:
+          SUITE_VERSION: ${{ inputs.suite-version }}
+        run: |
+          # A configuration of its own, so the repository's nuget.config cannot send the suite to another feed.
+          cat > "$RUNNER_TEMP/vlitz-nuget.config" <<'XML'
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          XML
+          dotnet tool install Vlitz.Recording.Conformance --version "$SUITE_VERSION" \
+            --tool-path "$RUNNER_TEMP/vlitz" --configfile "$RUNNER_TEMP/vlitz-nuget.config"
+          echo "$RUNNER_TEMP/vlitz" >> "$GITHUB_PATH"
+
+      - name: Build the replay worker
+        run: ${{ inputs.build }}
+
+      - name: Check the manifest
+        run: vlitz-recording-suite check-manifest "$MANIFEST"
+
+      - name: Check the fixtures
+        run: |
+          shopt -s globstar
+          mapfile -t fixtures < <(compgen -G "$FIXTURES" | sort)
+          if [ "${#fixtures[@]}" -eq 0 ]; then
+            echo "::error title=Vlitz recording::No fixture matches $FIXTURES. Record at least one session and commit it."
+            exit 1
+          fi
+          vlitz-recording-suite check-fixture "${fixtures[@]}" --manifest "$MANIFEST"
+
+      - name: Replay the fixtures
+        run: |
+          shopt -s globstar
+          mapfile -t fixtures < <(compgen -G "$FIXTURES" | sort)
+          vlitz-recording-suite replay "${fixtures[@]}" --manifest "$MANIFEST"
+
+      - name: Check that the worker refuses changed fixtures
+        run: |
+          shopt -s globstar
+          mapfile -t fixtures < <(compgen -G "$FIXTURES" | sort)
+          vlitz-recording-suite mutate "${fixtures[@]}" --manifest "$MANIFEST"
+
+      # `register` registers these bytes. It builds nothing, because it can ask for a Vlitz key.
+      - name: Pack the tested worker
+        run: |
+          entry=$(jq -r '.replayWorker.command[1] // empty' "$MANIFEST")
+          folder=$(dirname -- "${entry:-.}")
+          if [ "$folder" = "." ]; then
+            echo "::error title=Vlitz recording::Put the replay worker in a folder of its own. The manifest starts it as '$entry'."
+            exit 1
+          fi
+          tar -czf "$RUNNER_TEMP/vlitz-replay-worker.tar.gz" -- "$folder"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vlitz-replay-worker
+          path: ${{ runner.temp }}/vlitz-replay-worker.tar.gz
+          retention-days: 1
+          overwrite: true
+
+  register:
+    name: Register in Vlitz
+    needs: conformance
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && contains(fromJSON('["push", "schedule", "workflow_dispatch"]'), github.event_name)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            ${{ inputs.dotnet-version }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+
+      - name: Install the suite
+        env:
+          SUITE_VERSION: ${{ inputs.suite-version }}
+        run: |
+          cat > "$RUNNER_TEMP/vlitz-nuget.config" <<'XML'
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          XML
+          dotnet tool install Vlitz.Recording.Conformance --version "$SUITE_VERSION" \
+            --tool-path "$RUNNER_TEMP/vlitz" --configfile "$RUNNER_TEMP/vlitz-nuget.config"
+          echo "$RUNNER_TEMP/vlitz" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: vlitz-replay-worker
+          path: ${{ runner.temp }}/worker
+
+      - name: Register the manifest and the worker of this commit
+        env:
+          PORTAL: ${{ inputs.portal }}
+          GAME: ${{ inputs.game }}
+          STUDIO: ${{ inputs.studio }}
+          MANIFEST: ${{ inputs.manifest }}
+          FIXTURES: ${{ inputs.fixtures }}
+        run: |
+          portal="${PORTAL%/}"
+          tar -xzf "$RUNNER_TEMP/worker/vlitz-replay-worker.tar.gz"
+
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "::error title=Vlitz recording::The calling workflow must give this job 'id-token: write'."
+            exit 1
+          fi
+
+          # The token says which repository, branch and event this run belongs to. Its audience is this Portal only.
+          audience=$(PORTAL="$portal" jq -rn 'env.PORTAL | @uri')
+          ID_TOKEN=$(curl -sS --fail --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r '.value')
+          export ID_TOKEN
+          echo "::add-mask::$ID_TOKEN"
+
+          answer="$RUNNER_TEMP/vlitz-answer.json"
+          trap 'rm -f "$answer"' EXIT
+          status=$(jq -n '{token: env.ID_TOKEN, game: env.GAME, studio: env.STUDIO}' \
+            | curl -sS -o "$answer" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- \
+              "$portal/github/oidc/exchange")
+          unset ID_TOKEN
+          if [ "$status" != 200 ]; then
+            reason=$(jq -r '.error // empty' "$answer" 2>/dev/null || true)
+            echo "::error title=Vlitz recording::Vlitz gave no key (HTTP $status). ${reason:-Try again later.}"
+            exit 1
+          fi
+
+          VLITZ_MCP_API_KEY=$(jq -r '.key' "$answer")
+          echo "::add-mask::$VLITZ_MCP_API_KEY"
+          export VLITZ_MCP_API_KEY
+          rm -f "$answer"
+
+          shopt -s globstar
+          mapfile -t fixtures < <(compgen -G "$FIXTURES" | sort)
+          vlitz-recording-suite register-manifest "$MANIFEST" --portal "$portal" --game "$GAME"
+          vlitz-recording-suite register-worker "${fixtures[@]}" --manifest "$MANIFEST" \
+            --source-commit "$GITHUB_SHA" --portal "$portal" --game "$GAME"
