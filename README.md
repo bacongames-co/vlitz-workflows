@@ -37,7 +37,7 @@ jobs:
 | --- | --- | --- |
 | `game` | | The game's slug in Vlitz. |
 | `build` | | The command that builds the replay worker to the path that the manifest names. |
-| `studio` | | The studio's slug. Necessary only when two studios connected the repository. |
+| `studio` | | The studio's slug in Vlitz. Necessary when the game's **Builds** page shows no **Connect GitHub**, and when two studios connected the repository. |
 | `manifest` | `recording/manifest.json` | With no file there, the jobs are skipped. A skipped run checked nothing. |
 | `fixtures` | `recording/fixtures/*.json.gz` | One shell pattern. |
 | `dotnet-version` | `10.0.x` | The .NET SDK that builds the worker. |
