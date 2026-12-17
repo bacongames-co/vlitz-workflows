@@ -41,7 +41,7 @@ jobs:
 | `manifest` | `recording/manifest.json` | With no file there, the jobs are skipped. A skipped run checked nothing. |
 | `fixtures` | `recording/fixtures/*.json.gz` | One shell pattern. |
 | `dotnet-version` | `10.0.x` | The .NET SDK that builds the worker. |
-| `suite-version` | the version this release was tested with | `Vlitz.Recording.Conformance` on nuget.org. |
+| `suite-version` | the version this release was tested with | `Vlitz.Recording.Conformance` on nuget.org. A manifest on contract 0.4 needs 0.6.37 or later. |
 | `portal` | `https://portal.vlitz.co` | The Vlitz Portal. |
 
 **What it can reach.** The checks have read access to the repository and no access to Vlitz. The register job proves which
